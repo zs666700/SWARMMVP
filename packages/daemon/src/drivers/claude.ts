@@ -28,6 +28,7 @@ export const claudeDriver: RuntimeDriver = {
     busyDeliveryMode: 'notification',
     supportsSessionResume: true,
     supportsMcpBridge: true,
+    supportsAgentSuspend: true,
   },
 
   async prepareWorkspace(ctx: AgentSpawnContext): Promise<void> {
@@ -102,6 +103,53 @@ export const claudeDriver: RuntimeDriver = {
       },
       ...(sessionId ? { session_id: sessionId } : {}),
     });
+  },
+
+  encodeStdinMessageForAgent(message: { type: 'agent:suspend'; reason: string; approvalId: string; timestamp: string } | { type: 'agent:resume'; approvalId: string; approved: boolean; output?: string; error?: string; timestamp: string }, sessionId?: string): string {
+    if (message.type === 'agent:suspend') {
+      return JSON.stringify({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'input',
+            input: {
+              type: 'approval_wait',
+              approvalId: message.approvalId,
+              reason: message.reason,
+            }
+          }]
+        },
+        session_id: sessionId,
+      });
+    }
+    // resume message
+    return JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{
+          type: 'input',
+          input: {
+            type: message.approved ? 'approval_approved' : 'approval_rejected',
+            approvalId: message.approvalId,
+            output: message.output,
+            error: message.error,
+          }
+        }]
+      },
+      session_id: sessionId,
+    });
+  },
+
+  parseStdinAck(line: string): { type: 'suspend_ack'; approvalId: string } | null {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed?.type === 'approval_wait_ack' && parsed?.approvalId) {
+        return { type: 'suspend_ack', approvalId: parsed.approvalId };
+      }
+    } catch {}
+    return null;
   },
 
   parseOutput(line: string): AgentOutputEvent | null {

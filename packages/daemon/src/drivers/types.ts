@@ -10,6 +10,7 @@ export type RuntimeCapabilities = {
   busyDeliveryMode: BusyDeliveryMode;
   supportsSessionResume: boolean;
   supportsMcpBridge: boolean;
+  supportsAgentSuspend?: boolean;
 };
 
 export type PromptContextBlock = {
@@ -63,5 +64,7 @@ export interface RuntimeDriver {
   buildCommand(ctx: AgentSpawnContext): RuntimeCommand;
   prepareWorkspace?(ctx: AgentSpawnContext): Promise<void>;
   encodeStdinMessage?(text: string, sessionId?: string): string;
+  encodeStdinMessageForAgent?(message: { type: 'agent:suspend'; reason: string; approvalId: string; timestamp: string } | { type: 'agent:resume'; approvalId: string; approved: boolean; output?: string; error?: string; timestamp: string }, sessionId?: string): string;
+  parseStdinAck?(line: string): { type: 'suspend_ack'; approvalId: string } | null;
   parseOutput?(line: string): AgentOutputEvent | null;
 }
