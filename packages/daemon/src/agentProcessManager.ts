@@ -1,14 +1,18 @@
-import { appendFile, chmod, mkdir, writeFile } from 'fs/promises';
+import { appendFile, chmod, mkdir, writeFile, readFile } from 'fs/promises';
 import { delimiter, dirname, join, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { spawn, type ChildProcess } from 'child_process';
 import type { AgentRuntimeConfig, AgentDelivery, AgentActivity, WorkspaceEntry, WorkspaceError, TaskStatus } from '@crewden/shared';
+import type { AgentSuspendMessage, AgentResumeMessage } from '@crewden/shared';
 import type { AgentSpawnContext, RuntimeDriver } from './drivers/types.js';
+import { executeAction } from './actions.js';
 import { claudeDriver } from './drivers/claude.js';
 import { codexDriver } from './drivers/codex.js';
 import { geminiDriver } from './drivers/gemini.js';
 import { ensureAgentWorkspace, readAgentWorkspace } from './workspace/agentWorkspace.js';
 import { callInternalApi } from './internalAgentApi.js';
+import { assessExecCommand } from './riskPolicy.js';
+import { nanoid } from 'nanoid';
 
 const DRIVERS: Record<string, RuntimeDriver> = {
   claude: claudeDriver,
@@ -18,6 +22,12 @@ const DRIVERS: Record<string, RuntimeDriver> = {
 
 const MAX_TRANSIENT_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 10;
+
+const suspendedActions = new Map<string, {
+  entry: AgentEntry;
+  command: string;
+  resolve: (result: { approved: boolean; output?: string }) => void;
+}>();
 
 function buildAgentCliWrapper(): string {
   const moduleDir = dirname(fileURLToPath(import.meta.url));
@@ -314,7 +324,7 @@ export class AgentProcessManager {
     let fullStderr = '';
     let bridgeMessageSent = false;
 
-    proc.stdout?.on('data', (chunk: Buffer) => {
+    proc.stdout?.on('data', async (chunk: Buffer) => {
       const text = chunk.toString();
       process.stdout.write(`[agent:${entry.agentId}:stdout] ${text}`);
       fullStdout += text;
@@ -322,7 +332,7 @@ export class AgentProcessManager {
       const lines = outputBuffer.split('\n');
       outputBuffer = lines.pop() ?? '';
       for (const l of lines) {
-        if (this.handleOutputLine(entry, l)) bridgeMessageSent = true;
+        if (await this.handleOutputLine(entry, l)) bridgeMessageSent = true;
       }
     });
 
@@ -332,10 +342,10 @@ export class AgentProcessManager {
       process.stderr.write(`[agent:${entry.agentId}:stderr] ${text}`);
     });
 
-    proc.on('close', (code) => {
+    proc.on('close', async (code) => {
       console.log(`[daemon] agent ${entry.agentId} process exited with code ${code}`);
       if (outputBuffer.trim()) {
-        if (this.handleOutputLine(entry, outputBuffer.trim())) bridgeMessageSent = true;
+        if (await this.handleOutputLine(entry, outputBuffer.trim())) bridgeMessageSent = true;
       }
       if (code === 0 && entry.inbox[0]?.id === entry.activeDeliveryId) {
         entry.inbox.shift();
@@ -483,7 +493,7 @@ export class AgentProcessManager {
     return `[target=#${delivery.channelName} msg=${delivery.id}${thread} time=${delivery.createdAt} type=human] @${delivery.senderName}: ${delivery.content}`;
   }
 
-  private handleOutputLine(entry: AgentEntry, line: string): boolean {
+  private async handleOutputLine(entry: AgentEntry, line: string): Promise<boolean> {
     const parsed = entry.driver.parseOutput?.(line);
     if (parsed?.type === 'mcp_bridge_send') {
       console.log(`[daemon] agent ${entry.agentId} mcp bridge send: ${parsed.tool}`);
@@ -546,9 +556,60 @@ export class AgentProcessManager {
       return true;
     }
     if (parsed?.type === 'external_action') {
-      const detail = parsed.command ? `cli:${parsed.command}` : 'cli action';
-      console.log(`[daemon] agent ${entry.agentId} external action acknowledged: ${detail}`);
-      this.onActivity(entry.agentId, 'sending', detail);
+      const command = parsed.command;
+      if (command) {
+        const riskResult = assessExecCommand(command);
+        if (riskResult.dangerous) {
+          const approvalId = 'ap_' + nanoid();
+          const reason = `执行命令: ${command}`;
+          const chineseDescription = `执行命令: ${command}`;
+          const consequences = riskResult.reason.includes('delete') || riskResult.reason.includes('removal')
+            ? '此命令将删除文件或目录，可能导致重要数据丢失！'
+            : riskResult.reason.includes('sudo')
+              ? '此命令需要提升权限执行，可能修改系统关键文件！'
+              : '此命令可能存在安全风险，执行前请仔细确认！';
+
+          console.log(`[daemon] agent ${entry.agentId} detected dangerous command, suspending agent: ${command}`);
+
+          // 异步创建审批，不阻塞
+          callInternalApi({
+            command: {
+              method: 'POST',
+              path: '/approvals',
+              body: {
+                action_id: `act_${nanoid()}`,
+                agent_id: entry.agentId,
+                reason,
+                chinese_description: chineseDescription,
+                consequences,
+                risk_level: riskResult.level,
+              },
+            },
+            agentId: entry.agentId,
+            serverUrl: this.serverUrl,
+            token: (await readFile(this.agentTokenFile(entry), 'utf8')).trim(),
+            fetchImpl: fetch,
+          }).then(async (created) => {
+            if (created && (created as any).id) {
+              const serverApprovalId = (created as any).id;
+              // 暂停 Agent 等待用户决定
+              await this.suspendAgent(entry.agentId, serverApprovalId, chineseDescription);
+            }
+          }).catch((err) => {
+            console.error(`[daemon] agent ${entry.agentId} failed to create approval:`, err);
+          });
+
+          this.onActivity(entry.agentId, 'working', `detected dangerous command: ${command.slice(0, 50)}`);
+          return true;
+        } else {
+          const detail = `cli:${command}`;
+          console.log(`[daemon] agent ${entry.agentId} external action acknowledged: ${detail}`);
+          this.onActivity(entry.agentId, 'sending', detail);
+        }
+      } else {
+        console.log(`[daemon] agent ${entry.agentId} external action acknowledged: cli action`);
+        this.onActivity(entry.agentId, 'sending', 'cli action');
+      }
       return true;
     }
     if (parsed?.type === 'session_init') {
@@ -635,6 +696,71 @@ export class AgentProcessManager {
 
   isRunning(agentId: string): boolean {
     return this.agents.has(agentId);
+  }
+
+  suspendAgent(agentId: string, approvalId: string, reason: string): Promise<{ approved: boolean; output?: string }> {
+    const entry = this.agents.get(agentId);
+    if (!entry) {
+      return Promise.resolve({ approved: false, output: 'Agent not found' });
+    }
+
+    return new Promise((resolve) => {
+      suspendedActions.set(approvalId, { entry, command: reason, resolve });
+
+      const suspendMsg: AgentSuspendMessage = {
+        type: 'agent:suspend',
+        reason,
+        approvalId,
+        timestamp: new Date().toISOString(),
+      };
+
+      const encoded = entry.driver.encodeStdinMessageForAgent?.(suspendMsg, entry.sessionId);
+      if (encoded) {
+        entry.proc?.stdin?.write(`${encoded}\n`);
+        this.onActivity(entry.agentId, 'working', `awaiting approval: ${reason}`);
+      } else {
+        resolve({ approved: false, output: 'Driver does not support suspend' });
+        suspendedActions.delete(approvalId);
+      }
+    });
+  }
+
+  resumeAgent(approvalId: string, approved: boolean, output?: string, error?: string): void {
+    const suspended = suspendedActions.get(approvalId);
+    if (!suspended) return;
+
+    const { entry, resolve } = suspended;
+    suspendedActions.delete(approvalId);
+
+    const resumeMsg = {
+      type: 'agent:resume' as const,
+      approvalId,
+      approved,
+      output,
+      error,
+      timestamp: new Date().toISOString(),
+    };
+
+    const encoded = entry.driver.encodeStdinMessageForAgent?.(resumeMsg, entry.sessionId);
+    if (encoded) {
+      entry.proc?.stdin?.write(`${encoded}\n`);
+    }
+
+    resolve({ approved, output });
+    this.onActivity(entry.agentId, 'working', approved ? `approval approved` : `approval rejected`);
+  }
+
+  resumePendingApproval(approvalId: string, approved: boolean, output?: string, error?: string): void {
+    this.resumeAgent(approvalId, approved, output, error);
+  }
+
+  private async executeDangerousAction(action: any): Promise<{ stdout: string; stderr: string; status: string }> {
+    const result = await executeAction(action) as any;
+    return {
+      stdout: result.stdout || '',
+      stderr: result.stderr || '',
+      status: result.status || 'unknown',
+    };
   }
 
   listRunningAgentIds(): string[] {
