@@ -13,12 +13,20 @@ import { ObservabilityPanel } from './components/ObservabilityPanel.js';
 import { SwarmInitPanel } from './components/SwarmInitPanel.js';
 import { MobileTopBar } from './components/MobileTopBar.js';
 import { LoginView } from './components/LoginView.js';
+import { ApprovalDialog, ApprovalCollapsedBar } from './components/ApprovalDialog.js';
 import type { Channel, Message, MessageThread, Agent, Machine, AgentActivity, VersionInfo, Task, Reminder, SearchMessageResult, GoalBrief, GoalAlignment, ApprovalRecord, LockEvent } from './api.js';
-import { AuthError, WEB_COMMIT_SHA, WEB_VERSION, buildWsUrl, getChannels, getMessages, getMessageThread, sendMessage, getAgents, getMachines, getAgentActivities, getHubVersion, getTasks, messageToTask, startGoalAlignment, getAgentReminders, createChannel, deleteChannel, searchMessages, setAuthFailureHandler, verifyAuthToken, getApprovals, initSwarm } from './api.js';
+import { AuthError, WEB_COMMIT_SHA, WEB_VERSION, buildWsUrl, getChannels, getMessages, getMessageThread, sendMessage, getAgents, getMachines, getAgentActivities, getHubVersion, getTasks, messageToTask, startGoalAlignment, getAgentReminders, createChannel, deleteChannel, searchMessages, setAuthFailureHandler, verifyAuthToken, getApprovals, initSwarm, decideApproval } from './api.js';
 import { clearStoredAuthToken, getEffectiveAuthToken, markSignedOut, setStoredAuthToken } from './auth.js';
 import { notifyBrowser, requestPermission } from './notifications.js';
 
 const LAST_PAGE_KEY = 'crewden_last_page';
+const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
+
+function isApprovalActive(approval: ApprovalRecord, now: number = Date.now()): boolean {
+  if (approval.status !== 'pending') return false;
+  const createdAt = new Date(approval.createdAt).getTime();
+  return (now - createdAt) < APPROVAL_TIMEOUT_MS;
+}
 
 type MainView = 'channel' | 'tasks' | 'knowledge';
 type StoredPage = {
@@ -45,6 +53,7 @@ export function App() {
   const [remindersByAgent, setRemindersByAgent] = useState<Record<string, Reminder[]>>({});
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [lockEvents, setLockEvents] = useState<LockEvent[]>([]);
+  const [approvalsCollapsed, setApprovalsCollapsed] = useState(false);
   const [selectedView, setSelectedView] = useState<MainView>(initialPage.selectedView);
   const [selectedChannel, setSelectedChannel] = useState(initialPage.selectedChannel);
   const [selectedAgentId, setSelectedAgentId] = useState<string | undefined>(initialPage.selectedAgentId);
@@ -116,6 +125,21 @@ export function App() {
     setAuthFailureHandler(handleAuthExpired);
     return () => setAuthFailureHandler(undefined);
   }, [handleAuthExpired]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const cleanupInterval = setInterval(() => {
+      const now = Date.now();
+      setApprovals((prev) => {
+        const filtered = prev.filter(a => isApprovalActive(a, now));
+        if (filtered.length === 0) {
+          setApprovalsCollapsed(false);
+        }
+        return filtered;
+      });
+    }, 30000);
+    return () => clearInterval(cleanupInterval);
+  }, [isAuthenticated]);
 
   useEffect(() => {
     const token = getEffectiveAuthToken();
@@ -326,7 +350,17 @@ export function App() {
             if (current.some((activity) => activity.id === msg.activity.id)) return prev;
             return { ...prev, [msg.agentId]: [msg.activity, ...current].slice(0, 200) };
           });
-        } else if (msg.type === 'approval:requested' || msg.type === 'approval:resolved') {
+        } else if (msg.type === 'approval:requested') {
+          setApprovals((prev) => {
+            const current = msg.approval;
+            const exists = prev.some((approval) => approval.id === current.id);
+            return exists
+              ? prev.map((approval) => (approval.id === current.id ? current : approval))
+              : [current, ...prev];
+          });
+          // 新的审批请求自动展开弹窗
+          setApprovalsCollapsed(false);
+        } else if (msg.type === 'approval:resolved') {
           setApprovals((prev) => {
             const current = msg.approval;
             return prev.some((approval) => approval.id === current.id)
@@ -640,13 +674,179 @@ export function App() {
               messages={currentMessages}
               agents={agents}
               activitiesByAgent={activitiesByAgent}
+              lockEvents={lockEvents}
               targetMessageId={targetMessageId}
               onCreateTask={handleMessageToTask}
               onCreateGoal={handleMessageToGoal}
               onOpenThread={handleOpenThread}
               onOpenAgent={handleOpenAgent}
               onTargetMessageSettled={() => setTargetMessageId(undefined)}
+              onTriggerTestLock={() => {
+                setLockEvents((prev) => [
+                  { type: 'locked', path: 'src/test-file.ts', agentId: 'test-agent-1', since: new Date().toISOString() },
+                  { type: 'locked', path: 'src/another-file.ts', agentId: 'test-agent-2', since: new Date().toISOString() },
+                  ...prev,
+                ]);
+              }}
+              onReleaseTestLock={() => {
+                setLockEvents((prev) => prev.filter((lock) => lock.type !== 'locked' || lock.path !== 'src/test-file.ts'));
+              }}
             />
+            {/* High-Risk Approval Dialog - Floating above Composer */}
+            {(() => {
+              const now = Date.now();
+              const pendingApprovals = approvals.filter((approval) => isApprovalActive(approval, now));
+              if (pendingApprovals.length === 0) return null;
+
+              const handleApprove = async (approvalId: string) => {
+                try {
+                  const updated = await decideApproval(approvalId, true, 'user');
+                  setApprovals((prev) => {
+                    const newApprovals = prev.map((a) => (a.id === updated.id ? updated : a));
+                    const activeApprovals = newApprovals.filter((a) => isApprovalActive(a));
+                    if (activeApprovals.length === 0) {
+                      setApprovalsCollapsed(false);
+                    }
+                    return activeApprovals;
+                  });
+                } catch (err) {
+                  console.error('Failed to approve:', err);
+                }
+              };
+
+              const handleReject = async (approvalId: string) => {
+                try {
+                  const updated = await decideApproval(approvalId, false, 'user');
+                  setApprovals((prev) => {
+                    const newApprovals = prev.map((a) => (a.id === updated.id ? updated : a));
+                    const activeApprovals = newApprovals.filter((a) => isApprovalActive(a));
+                    if (activeApprovals.length === 0) {
+                      setApprovalsCollapsed(false);
+                    }
+                    return activeApprovals;
+                  });
+                } catch (err) {
+                  console.error('Failed to reject:', err);
+                }
+              };
+
+              const highestRisk = pendingApprovals.reduce((highest, a) => {
+                const levels: Record<string, number> = { low: 1, medium: 2, high: 3 };
+                const current = levels[a.riskLevel ?? ''] || 0;
+                const highestLevel = levels[highest] || 0;
+                return current > highestLevel ? (a.riskLevel ?? 'high') : highest;
+              }, 'high');
+
+              if (approvalsCollapsed) {
+                return (
+                  <ApprovalCollapsedBar
+                    count={pendingApprovals.length}
+                    riskLevel={highestRisk}
+                    onExpand={() => setApprovalsCollapsed(false)}
+                  />
+                );
+              }
+
+              // Show only the first (highest priority) approval as floating dialog
+              const firstApproval = pendingApprovals[0];
+              return (
+                <ApprovalDialog
+                  key={firstApproval.id}
+                  approval={firstApproval}
+                  agents={agents}
+                  onApprove={handleApprove}
+                  onReject={handleReject}
+                  onCollapse={() => setApprovalsCollapsed(true)}
+                />
+              );
+            })()}
+            {/* Active File Locks Bar - Above Composer */}
+            {(() => {
+              const activeLocks = lockEvents.filter((lock) => lock.type === 'locked');
+              if (activeLocks.length === 0) return null;
+              return (
+                <div className="active-locks-bar" style={{
+                  background: '#ff3b30',
+                  borderTop: '2px solid #000',
+                  borderBottom: '2px solid #000',
+                  padding: '8px 16px',
+                  fontFamily: "'Courier New', monospace",
+                  flexShrink: 0,
+                  animation: 'active-locks-bar-pulse 1.5s ease-in-out infinite',
+                }}>
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                  }}>
+                    <span style={{
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: '#fff',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                    }}>
+                      <span style={{ fontSize: 16 }}>🔒</span>
+                      ACTIVE FILE LOCKS ({activeLocks.length})
+                    </span>
+                    <div style={{
+                      display: 'flex',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                      marginLeft: 'auto',
+                    }}>
+                      {activeLocks.slice(0, 3).map((lock, idx) => (
+                        <span
+                          key={`lock:${lock.path}:${idx}`}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '2px 6px',
+                            background: '#fff',
+                            border: '1px solid #000',
+                            fontSize: 10,
+                            color: '#ff3b30',
+                            fontWeight: 700,
+                          }}
+                        >
+                          <span>{resolveAgentName(lock.agentId, agents)}</span>
+                          <code style={{
+                            background: '#ff3b30',
+                            color: '#fff',
+                            padding: '0 3px',
+                            fontFamily: "'Courier New', monospace",
+                            fontSize: 9,
+                            maxWidth: 120,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}>
+                            {lock.path.split('/').pop() || lock.path}
+                          </code>
+                          {lock.since ? (
+                            <span style={{ fontSize: 9, color: '#666' }}>
+                              {formatLockDuration(lock.since)}
+                            </span>
+                          ) : null}
+                        </span>
+                      ))}
+                      {activeLocks.length > 3 ? (
+                        <span style={{
+                          fontSize: 10,
+                          color: '#fff',
+                          fontWeight: 700,
+                          alignSelf: 'center',
+                        }}>
+                          +{activeLocks.length - 3} more
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
             <Composer
               agents={agents}
               channelName={selectedChannelObj?.name ?? selectedChannel}
@@ -866,4 +1066,21 @@ function pageToPath({ selectedView, selectedChannel, selectedAgentId, rightPanel
   if (selectedView === 'tasks') return '/tasks';
   if (selectedView === 'knowledge') return '/knowledge';
   return `/channels/${encodeURIComponent(selectedChannel)}`;
+}
+
+function resolveAgentName(agentId: string, agents: Agent[]): string {
+  const agent = agents.find((a) => a.id === agentId);
+  return agent?.displayName ?? agent?.name ?? agentId;
+}
+
+function formatLockDuration(since: string): string {
+  const startTime = new Date(since).getTime();
+  const now = Date.now();
+  const elapsed = now - startTime;
+  const seconds = Math.floor(elapsed / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${minutes % 60}m`;
 }

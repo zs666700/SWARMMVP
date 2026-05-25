@@ -124,6 +124,25 @@ export const TimeoutErrorPayloadSchema = z.object({
   stderr: z.string().optional(),
 });
 
+// Agent suspend/resume for approval blocking
+export const AgentSuspendMessageSchema = z.object({
+  type: z.literal('agent:suspend'),
+  reason: z.string(),
+  approvalId: z.string(),
+  timestamp: z.string(),
+});
+
+export const AgentResumeMessageSchema = z.object({
+  type: z.literal('agent:resume'),
+  approved: z.boolean(),
+  output: z.string().optional(),
+  error: z.string().optional(),
+  timestamp: z.string(),
+});
+
+export type AgentSuspendMessage = z.infer<typeof AgentSuspendMessageSchema>;
+export type AgentResumeMessage = z.infer<typeof AgentResumeMessageSchema>;
+
 export const RiskLevel = z.enum(["low", "medium", "high"]);
 
 // Exports for types
@@ -486,6 +505,8 @@ export type DaemonToServer =
   | { type: 'lock:update'; path: string; state: 'locked' | 'released'; agentId: string; since?: string }
   | { type: 'daemon:action:update'; agentId: string; action: DaemonActionUpdate };
 
+// exports for types
+
 export type ServerToDaemon =
   | { type: 'ping' }
   | { type: 'approval:requested'; approval: ApprovalRecord }
@@ -496,7 +517,9 @@ export type ServerToDaemon =
   | { type: 'agent:reset-workspace'; agentId: string }
   | { type: 'workspace:read'; agentId: string; requestId: string; relPath: string }
   | { type: 'machine:runtime_models:detect'; runtime: RuntimeId; requestId: string }
-  | { type: 'action:execute'; agentId: string; action: DaemonActionRequest };
+  | { type: 'action:execute'; agentId: string; action: DaemonActionRequest }
+  | z.infer<typeof AgentSuspendMessageSchema>
+  | z.infer<typeof AgentResumeMessageSchema>;
 
 export type Message = {
   id: string;
