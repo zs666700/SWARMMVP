@@ -134,7 +134,7 @@ export function ChannelView({
           #
         </div>
         <span style={{ fontWeight: 700, fontSize: 15 }}>{channelName}</span>
-        <span style={{ fontSize: 12, color: '#888', marginLeft: 4 }}>— chat channel</span>
+        <span style={{ fontSize: 12, color: '#888', marginLeft: 4 }}>— chat channel（聊天频道）</span>
         <div style={{ position: 'relative', marginLeft: 'auto' }}>
           <button
             type="button"

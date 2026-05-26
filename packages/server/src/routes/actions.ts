@@ -40,7 +40,7 @@ export async function actionRoutes(app: FastifyInstance) {
     };
 
     // Validate action tool
-    const allowedTools = ['file_read', 'file_write', 'exec_cmd', 'dir_mkdir', 'dir_readdir', 'dir_rm'];
+    const allowedTools = ['file_read', 'file_write', 'file_delete', 'exec_cmd', 'dir_mkdir', 'dir_readdir', 'dir_rm'];
     if (!allowedTools.includes(action.tool)) {
       return reply.status(400).send({ error: `Unknown tool: ${action.tool}. Allowed: ${allowedTools.join(', ')}` });
     }

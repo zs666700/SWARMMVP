@@ -14,6 +14,12 @@ export type RiskResult = {
 
 const HIGH_RISK_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /(?:\brm\b.*-(?:r|f|rf|fr)\b|rm\s+-[^-]*[rf])/i, reason: 'recursive file removal' },
+  { pattern: /\brm\b/i, reason: 'file removal command' },
+  { pattern: /\b(del|erase|rd|rmdir)\b.*(\/[sfq]|-[rf]|-[Rr]|[Ff]orce)/i, reason: 'Windows file/directory deletion with force flag' },
+  { pattern: /^(\s*)?(del|erase)\b/i, reason: 'Windows file deletion command' },
+  { pattern: /^(\s*)?(rd|rmdir)\b/i, reason: 'Windows directory deletion command' },
+  { pattern: /\bRemove-Item\b.*(-[Rr]ecurse|-[Ff]orce)/i, reason: 'PowerShell recursive/force deletion' },
+  { pattern: /\bRemove-Item\b/i, reason: 'PowerShell item deletion' },
   { pattern: /(?::>|2>&1.*>)/i, reason: 'stdout redirection may overwrite files' },
   { pattern: /\bsudo\b/i, reason: 'privilege escalation (sudo)' },
   { pattern: /\bchmod\s+777\b/i, reason: 'world-writable permission change' },

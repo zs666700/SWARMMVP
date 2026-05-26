@@ -107,35 +107,41 @@ export const claudeDriver: RuntimeDriver = {
 
   encodeStdinMessageForAgent(message: { type: 'agent:suspend'; reason: string; approvalId: string; timestamp: string } | { type: 'agent:resume'; approvalId: string; approved: boolean; output?: string; error?: string; timestamp: string }, sessionId?: string): string {
     if (message.type === 'agent:suspend') {
+      const text = `\`\`\`APPROVAL_WAIT
+approvalId: ${message.approvalId}
+reason: ${message.reason}
+timestamp: ${message.timestamp}
+\`\`\`
+请暂停当前操作，等待用户批准后再继续。`;
       return JSON.stringify({
         type: 'user',
         message: {
           role: 'user',
           content: [{
-            type: 'input',
-            input: {
-              type: 'approval_wait',
-              approvalId: message.approvalId,
-              reason: message.reason,
-            }
+            type: 'text',
+            text,
           }]
         },
         session_id: sessionId,
       });
     }
     // resume message
+    const status = message.approved ? 'APPROVAL_APPROVED' : 'APPROVAL_REJECTED';
+    const text = `\`\`\`${status}
+approvalId: ${message.approvalId}
+approved: ${message.approved}
+${message.output ? `output: ${message.output}` : ''}
+${message.error ? `error: ${message.error}` : ''}
+timestamp: ${message.timestamp}
+\`\`\`
+${message.approved ? '用户已批准，你可以继续执行操作。' : '用户已拒绝，请停止当前操作。'}`;
     return JSON.stringify({
       type: 'user',
       message: {
         role: 'user',
         content: [{
-          type: 'input',
-          input: {
-            type: message.approved ? 'approval_approved' : 'approval_rejected',
-            approvalId: message.approvalId,
-            output: message.output,
-            error: message.error,
-          }
+          type: 'text',
+          text,
         }]
       },
       session_id: sessionId,
@@ -149,6 +155,14 @@ export const claudeDriver: RuntimeDriver = {
         return { type: 'suspend_ack', approvalId: parsed.approvalId };
       }
     } catch {}
+    
+    // 支持文本格式：```APPROVAL_WAIT_ACK\napprovalId: xxx\n```
+    if (line.includes('APPROVAL_WAIT_ACK')) {
+      const match = line.match(/approvalId:\s*(\S+)/);
+      if (match) {
+        return { type: 'suspend_ack', approvalId: match[1] };
+      }
+    }
     return null;
   },
 
@@ -180,11 +194,35 @@ export const claudeDriver: RuntimeDriver = {
           .map((block: any) => String(block.text))
           .join('\n')
           .trim();
-        if (text) return { type: 'message', content: text };
+        
+        if (text) {
+          return { type: 'message', content: text };
+        }
+        
+        const inputBlock = event.message.content.find((block: any) => block?.type === 'input');
+        if (inputBlock && inputBlock.input) {
+          const inputType = inputBlock.input.type;
+          if (inputType === 'approval_wait' || inputType === 'approval_approved' || inputType === 'approval_rejected') {
+            return { type: 'activity', detail: `approval:${inputType}` };
+          }
+        }
+        
         const toolUse = event.message.content.find((block: any) => block?.type === 'tool_use');
         if (toolUse) {
           const name: string = toolUse.name ?? '';
-          if (MCP_SEND_TOOLS.has(name)) return { type: 'mcp_bridge_send', tool: name };
+          if (MCP_SEND_TOOLS.has(name)) {
+            return { type: 'mcp_bridge_send', tool: name };
+          }
+          
+          const dangerousTools = new Set(['Bash', 'PowerShell', 'Shell', 'Terminal']);
+          if (dangerousTools.has(name)) {
+            const args = toolUse.input ?? toolUse.args ?? {};
+            const command = typeof args === 'object' ? (args.command ?? args.script ?? args.code ?? '') : '';
+            if (typeof command === 'string' && command.trim()) {
+              return { type: 'external_action', command: command.trim() };
+            }
+          }
+          
           return { type: 'activity', detail: `tool:${name || 'unknown_tool'}` };
         }
       }

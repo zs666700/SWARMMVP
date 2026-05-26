@@ -507,6 +507,87 @@ export class AgentProcessManager {
         return true;
       }
       console.log(`[daemon] agent ${entry.agentId} reply: ${parsed.content}`);
+      
+      // 检测消息中是否包含高危命令
+      const dangerousPattern = /\[\[CREWDEN_ACTION_SENT\]\]\s*\{.*?"command".*?\}/;
+      const hasActionMarker = dangerousPattern.test(parsed.content);
+      console.log(`[daemon] hasActionMarker: ${hasActionMarker}`);
+      
+      if (hasActionMarker) {
+        // 解析操作标记
+        const match = parsed.content.match(dangerousPattern);
+        if (match) {
+          try {
+            const jsonStart = match[0].indexOf('{');
+            const jsonStr = match[0].slice(jsonStart);
+            const actionData = JSON.parse(jsonStr);
+            const command = actionData.command;
+            
+            console.log(`[daemon] detected action marker with command: ${command}`);
+            
+            if (command) {
+              const riskResult = assessExecCommand(command);
+              if (riskResult.dangerous) {
+                console.log(`[daemon] command is dangerous, creating approval...`);
+                const approvalId = 'ap_' + nanoid();
+                const reason = `执行命令: ${command}`;
+                const chineseDescription = `执行命令: ${command}`;
+                const consequences = riskResult.reason.includes('delete') || riskResult.reason.includes('removal')
+                  ? '此命令将删除文件或目录，可能导致重要数据丢失！'
+                  : riskResult.reason.includes('sudo')
+                    ? '此命令需要提升权限执行，可能修改系统关键文件！'
+                    : '此命令可能存在安全风险，执行前请仔细确认！';
+                
+                console.log(`[daemon] creating approval for command: ${command}`);
+                
+                (async () => {
+                  try {
+                    const token = (await readFile(this.agentTokenFile(entry), 'utf8')).trim();
+                    console.log(`[daemon] calling API to create approval...`);
+                    console.log(`[daemon] serverUrl: ${this.serverUrl}`);
+                    console.log(`[daemon] agentId: ${entry.agentId}`);
+                    
+                    const result = await callInternalApi({
+                      command: {
+                        method: 'POST',
+                        path: '/approvals',
+                        body: {
+                          action_id: `act_${nanoid()}`,
+                          agent_id: entry.agentId,
+                          reason,
+                          chinese_description: chineseDescription,
+                          consequences,
+                          risk_level: riskResult.level,
+                        },
+                      },
+                      agentId: entry.agentId,
+                      serverUrl: this.serverUrl,
+                      token,
+                      fetchImpl: fetch,
+                    });
+                    
+                    console.log(`[daemon] approval created successfully:`, JSON.stringify(result));
+                    
+                    // 使用服务器返回的 approvalId 设置挂起状态
+                    const serverApprovalId = (result as any)?.id;
+                    if (serverApprovalId) {
+                      this.suspendAgent(entry.agentId, serverApprovalId, chineseDescription);
+                    }
+                  } catch (err) {
+                    console.error(`[daemon] failed to create approval:`, err);
+                  }
+                })();
+                
+                this.onActivity(entry.agentId, 'working', `detected dangerous command: ${command.slice(0, 50)}`);
+                return true;
+              }
+            }
+          } catch (err) {
+            console.error(`[daemon] failed to parse action marker:`, err);
+          }
+        }
+      }
+      
       this.appendTranscriptLater(entry, this.agentTranscriptName(entry), parsed.content);
       const activeDelivery = entry.inbox.find((delivery) => delivery.id === entry.activeDeliveryId) ?? entry.inbox[0];
       this.onMessage(entry.agentId, entry.channelId, parsed.content, activeDelivery?.threadRootId);
@@ -571,33 +652,41 @@ export class AgentProcessManager {
 
           console.log(`[daemon] agent ${entry.agentId} detected dangerous command, suspending agent: ${command}`);
 
+          // 先暂停 Agent（使用本地 approvalId）
+          this.suspendAgent(entry.agentId, approvalId, chineseDescription);
+
           // 异步创建审批，不阻塞
-          callInternalApi({
-            command: {
-              method: 'POST',
-              path: '/approvals',
-              body: {
-                action_id: `act_${nanoid()}`,
-                agent_id: entry.agentId,
-                reason,
-                chinese_description: chineseDescription,
-                consequences,
-                risk_level: riskResult.level,
-              },
-            },
-            agentId: entry.agentId,
-            serverUrl: this.serverUrl,
-            token: (await readFile(this.agentTokenFile(entry), 'utf8')).trim(),
-            fetchImpl: fetch,
-          }).then(async (created) => {
-            if (created && (created as any).id) {
-              const serverApprovalId = (created as any).id;
-              // 暂停 Agent 等待用户决定
-              await this.suspendAgent(entry.agentId, serverApprovalId, chineseDescription);
+          (async () => {
+            try {
+              const token = (await readFile(this.agentTokenFile(entry), 'utf8')).trim();
+              console.log(`[daemon] agent ${entry.agentId} creating approval for command: ${command.slice(0, 50)}...`);
+              console.log(`[daemon] serverUrl: ${this.serverUrl}`);
+              console.log(`[daemon] agentId: ${entry.agentId}`);
+              
+              const result = await callInternalApi({
+                command: {
+                  method: 'POST',
+                  path: '/approvals',
+                  body: {
+                    action_id: `act_${nanoid()}`,
+                    agent_id: entry.agentId,
+                    reason,
+                    chinese_description: chineseDescription,
+                    consequences,
+                    risk_level: riskResult.level,
+                  },
+                },
+                agentId: entry.agentId,
+                serverUrl: this.serverUrl,
+                token,
+                fetchImpl: fetch,
+              });
+              
+              console.log(`[daemon] approval created successfully:`, JSON.stringify(result));
+            } catch (err) {
+              console.error(`[daemon] agent ${entry.agentId} failed to create approval:`, err);
             }
-          }).catch((err) => {
-            console.error(`[daemon] agent ${entry.agentId} failed to create approval:`, err);
-          });
+          })();
 
           this.onActivity(entry.agentId, 'working', `detected dangerous command: ${command.slice(0, 50)}`);
           return true;
@@ -699,13 +788,17 @@ export class AgentProcessManager {
   }
 
   suspendAgent(agentId: string, approvalId: string, reason: string): Promise<{ approved: boolean; output?: string }> {
+    console.log('[daemon] suspendAgent called with approvalId:', approvalId, 'agentId:', agentId);
     const entry = this.agents.get(agentId);
     if (!entry) {
+      console.log('[daemon] ERROR: Agent not found:', agentId);
       return Promise.resolve({ approved: false, output: 'Agent not found' });
     }
 
     return new Promise((resolve) => {
       suspendedActions.set(approvalId, { entry, command: reason, resolve });
+      console.log('[daemon] Added suspended action with approvalId:', approvalId);
+      console.log('[daemon] Current suspended action IDs:', Array.from(suspendedActions.keys()));
 
       const suspendMsg: AgentSuspendMessage = {
         type: 'agent:suspend',
@@ -716,9 +809,11 @@ export class AgentProcessManager {
 
       const encoded = entry.driver.encodeStdinMessageForAgent?.(suspendMsg, entry.sessionId);
       if (encoded) {
+        console.log('[daemon] Sending suspend message to agent:', encoded.substring(0, 100) + '...');
         entry.proc?.stdin?.write(`${encoded}\n`);
         this.onActivity(entry.agentId, 'working', `awaiting approval: ${reason}`);
       } else {
+        console.log('[daemon] WARNING: encodeStdinMessageForAgent returned null/undefined');
         resolve({ approved: false, output: 'Driver does not support suspend' });
         suspendedActions.delete(approvalId);
       }
@@ -726,8 +821,14 @@ export class AgentProcessManager {
   }
 
   resumeAgent(approvalId: string, approved: boolean, output?: string, error?: string): void {
+    console.log('[daemon] resumeAgent called with approvalId:', approvalId, 'approved:', approved);
     const suspended = suspendedActions.get(approvalId);
-    if (!suspended) return;
+    if (!suspended) {
+      console.log('[daemon] ERROR: No suspended action found for approvalId:', approvalId);
+      console.log('[daemon] Available suspended action IDs:', Array.from(suspendedActions.keys()));
+      return;
+    }
+    console.log('[daemon] Found suspended action, resuming agent...');
 
     const { entry, resolve } = suspended;
     suspendedActions.delete(approvalId);
@@ -743,7 +844,10 @@ export class AgentProcessManager {
 
     const encoded = entry.driver.encodeStdinMessageForAgent?.(resumeMsg, entry.sessionId);
     if (encoded) {
+      console.log('[daemon] Sending resume message to agent:', encoded.substring(0, 100) + '...');
       entry.proc?.stdin?.write(`${encoded}\n`);
+    } else {
+      console.log('[daemon] WARNING: encodeStdinMessageForAgent returned null/undefined');
     }
 
     resolve({ approved, output });

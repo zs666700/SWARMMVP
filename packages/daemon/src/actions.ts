@@ -1,7 +1,7 @@
 import { DaemonActionRequestSchema } from '@crewden/shared';
 import { lockManager } from './locks.js';
 import { runWithTimeout } from './timeouts.js';
-import { assessExecCommand } from './riskPolicy.js';
+import { assessExecCommand, assessFileWritePath } from './riskPolicy.js';
 import { nanoid } from 'nanoid';
 import { spawn } from 'child_process';
 import { mkdir, readdir, rm, readFile, writeFile } from 'fs/promises';
@@ -72,6 +72,19 @@ async function performExecution(execReq: any, options?: { bypassApprovalCheck?: 
       await rm(dirPath, { recursive: true, force: true });
       return { stdout: `removed: ${dirPath}`, stderr: '' };
     })() as Promise<any>;
+  } else if (execReq.tool === 'file_delete') {
+    const targetPath = execReq.target_path;
+    if (typeof targetPath !== 'string') {
+      return { action_id: execReq.action_id, status: 'error', error_type: 'InvalidParam', stderr: 'file_delete requires target_path string', timestamp: new Date().toISOString() };
+    }
+    if (process.env.E2E_ALLOW_EXEC !== 'true') {
+      execPromise = (async () => ({ stdout: `[simulated] deleted ${targetPath}`, stderr: '' }))() as Promise<any>;
+    } else {
+      execPromise = (async () => {
+        await rm(targetPath, { force: true });
+        return { stdout: `deleted: ${targetPath}`, stderr: '' };
+      })() as Promise<any>;
+    }
   } else if (execReq.tool === 'file_read') {
     const targetPath = execReq.target_path;
     if (typeof targetPath !== 'string') {
@@ -139,14 +152,29 @@ async function performExecution(execReq: any, options?: { bypassApprovalCheck?: 
   };
 }
 
-async function createServerApproval(payload: { action_id?: string; agent_id?: string; reason?: string }) {
+async function createServerApproval(payload: { 
+  action_id?: string; 
+  agent_id?: string; 
+  reason?: string;
+  chineseDescription?: string;
+  consequences?: string;
+  riskLevel?: 'low' | 'medium' | 'high';
+}) {
   const server = process.env.SERVER_URL ?? process.env.SERVER_API_URL ?? 'http://localhost:3000';
   try {
     const fetchImpl = globalThis.fetch ?? (await import('node-fetch')).default;
+    const body = { 
+      action_id: payload.action_id, 
+      agent_id: payload.agent_id, 
+      reason: payload.reason,
+      chineseDescription: payload.chineseDescription,
+      consequences: payload.consequences,
+      riskLevel: payload.riskLevel
+    };
     const res = await fetchImpl(`${server.replace(/\/$/, '')}/api/v1/approvals`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action_id: payload.action_id, agent_id: payload.agent_id, reason: payload.reason }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) throw new Error('create approval failed');
     const json = await res.json();
@@ -196,14 +224,117 @@ export async function executeAction(action: unknown) {
 
   const req = parsed.data;
 
-  // High-risk detection for exec commands (last-line daemon defense)
-  const cmd = req.params?.command;
-  const riskResult = typeof cmd === "string" ? assessExecCommand(cmd) : null;
-  if (req.tool === "exec_cmd" && riskResult?.dangerous && !(req as any).__approved) {
-    // Return risk_detected first, then attempt to create approval on server
-    const created = await createServerApproval({ action_id: req.action_id, agent_id: req.agent_id, reason: `exec: ${cmd}` });
+  // 需要审批的操作类型
+  const requiresApproval = ['file_delete', 'dir_rm', 'exec_cmd'];
+  
+  // 检查文件写入系统路径
+  if (req.tool === 'file_write' && req.target_path && !(req as any).__approved) {
+    const targetPath = req.target_path;
+    const riskResult = assessFileWritePath(targetPath);
+    if (riskResult.dangerous) {
+      const reason = `写入系统路径: ${targetPath}`;
+      const chineseDescription = `写入系统路径: ${targetPath}`;
+      const consequences = '此操作可能修改系统关键配置文件，导致系统不稳定或无法正常运行！';
+      const riskLevel = riskResult.level;
+
+      // 创建审批请求
+      const created = await createServerApproval({ 
+        action_id: req.action_id, 
+        agent_id: req.agent_id, 
+        reason, 
+        chineseDescription,
+        consequences,
+        riskLevel 
+      });
+      const approvalId = (created && created.id) ? created.id : ('ap_' + nanoid());
+      // 保存原始请求以便审批通过后执行
+      pendingActions.set(approvalId, req);
+      return {
+        action_id: req.action_id,
+        status: 'risk_detected',
+        approval_id: approvalId,
+        timestamp: new Date().toISOString(),
+      };
+    }
+  }
+  
+  // 检查是否需要审批
+  if (requiresApproval.includes(req.tool) && !(req as any).__approved) {
+    let reason: string;
+    let riskLevel: 'low' | 'medium' | 'high' = 'high';
+    let chineseDescription: string;
+    let consequences: string;
+    
+    if (req.tool === 'file_delete') {
+      const targetPath = req.target_path || 'unknown';
+      reason = `删除文件: ${targetPath}`;
+      chineseDescription = `删除文件: ${targetPath}`;
+      consequences = '此操作将永久删除该文件，数据无法恢复！';
+      riskLevel = 'high';
+    } else if (req.tool === 'dir_rm') {
+      const dirPath = req.params?.path || 'unknown';
+      reason = `删除目录: ${dirPath}`;
+      chineseDescription = `删除目录: ${dirPath}`;
+      consequences = '此操作将永久删除该目录及其所有子文件和子目录，数据无法恢复！';
+      riskLevel = 'high';
+    } else if (req.tool === 'exec_cmd') {
+      const cmd = req.params?.command;
+      const riskResult = typeof cmd === "string" ? assessExecCommand(cmd) : null;
+      if (!riskResult?.dangerous) {
+        // 如果不是危险命令，直接执行
+        return performExecution(req);
+      }
+      reason = `执行命令: ${cmd}`;
+      riskLevel = riskResult.level || 'high';
+      
+      // 根据风险原因生成中文描述和后果
+      const reasonLower = (riskResult.reason || '').toLowerCase();
+      if (reasonLower.includes('windows') || reasonLower.includes('file deletion') || reasonLower.includes('directory deletion')) {
+        chineseDescription = `执行删除命令: ${cmd}`;
+        consequences = '此命令将删除文件或目录，可能导致重要数据丢失！';
+      } else if (reasonLower.includes('recursive')) {
+        chineseDescription = `执行递归删除命令: ${cmd}`;
+        consequences = '此命令将递归删除文件和目录，可能导致大量数据丢失！';
+      } else if (reasonLower.includes('force') || reasonLower.includes('sudo')) {
+        chineseDescription = `执行强制/提权命令: ${cmd}`;
+        consequences = '此命令使用强制操作或管理员权限，可能绕过安全检查！';
+      } else if (reasonLower.includes('format') || reasonLower.includes('mkfs')) {
+        chineseDescription = `执行磁盘格式化命令: ${cmd}`;
+        consequences = '此命令将格式化磁盘，所有数据将被永久清除！';
+      } else if (reasonLower.includes('force push')) {
+        chineseDescription = `执行 Git 强制推送: ${cmd}`;
+        consequences = '此操作可能覆盖远程仓库的历史记录，导致团队协作混乱！';
+      } else if (reasonLower.includes('sql') || reasonLower.includes('drop') || reasonLower.includes('delete')) {
+        chineseDescription = `执行 SQL 危险操作: ${cmd}`;
+        consequences = '此 SQL 操作可能删除或修改大量数据，导致数据丢失！';
+      } else if (reasonLower.includes('shutdown') || reasonLower.includes('reboot')) {
+        chineseDescription = `执行系统控制命令: ${cmd}`;
+        consequences = '此命令可能关闭或重启系统，影响服务运行！';
+      } else if (reasonLower.includes('pipe') || reasonLower.includes('curl') || reasonLower.includes('wget')) {
+        chineseDescription = `执行网络脚本命令: ${cmd}`;
+        consequences = '此命令可能从网络下载并执行未知代码，存在安全风险！';
+      } else {
+        chineseDescription = `执行高危命令: ${cmd}`;
+        consequences = '此命令被识别为高危操作，请仔细审查后再决定是否执行！';
+      }
+    } else {
+      reason = `操作: ${req.tool}`;
+      chineseDescription = `未知操作: ${req.tool}`;
+      consequences = '此操作需要您的确认才能执行。';
+      riskLevel = 'medium';
+    }
+
+    // 创建审批请求
+    const created = await createServerApproval({ 
+      action_id: req.action_id, 
+      agent_id: req.agent_id, 
+      reason, 
+      chineseDescription,
+      consequences,
+      riskLevel 
+    });
     const approvalId = (created && created.id) ? created.id : ('ap_' + nanoid());
-    // store the original request for resume when approval arrives
+    // 保存原始请求以便审批通过后执行
     pendingActions.set(approvalId, req);
     return {
       action_id: req.action_id,

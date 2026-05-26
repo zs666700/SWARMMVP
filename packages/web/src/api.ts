@@ -163,6 +163,28 @@ export async function getApprovals(): Promise<ApprovalRecord[]> {
   return r.json();
 }
 
+export async function createApproval(data: {
+  actionId?: string;
+  swarmId?: string;
+  agentId?: string;
+  reason?: string;
+  riskLevel?: 'low' | 'medium' | 'high';
+}): Promise<ApprovalRecord> {
+  const r = await apiFetch(`${API_BASE}/api/v1/approvals`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      action_id: data.actionId,
+      swarm_id: data.swarmId,
+      agent_id: data.agentId,
+      reason: data.reason,
+      risk_level: data.riskLevel,
+    }),
+  });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? 'Failed to create approval');
+  return r.json();
+}
+
 export async function initSwarm(channelId: string, agents: Array<{ agent_id: string; role?: string; allowed_tools?: string[] }>): Promise<{ swarm_id: string; status: string }> {
   const r = await apiFetch(`${API_BASE}/api/v1/swarm/init`, {
     method: 'POST',

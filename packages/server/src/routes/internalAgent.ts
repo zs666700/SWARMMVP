@@ -35,6 +35,7 @@ import {
   type Task,
   type TaskProgressEventType,
   type TaskReview,
+  type ApprovalRecord,
 } from '@crewden/shared';
 import { buildClarifyingQuestions, inferGoalRiskLevel, recommendAgentsForGoal, toRuntimeConfig } from '@crewden/hub-core';
 import { getStore } from '../db.js';
@@ -57,6 +58,55 @@ export async function internalAgentRoutes(app: FastifyInstance) {
     if (!token) return reply.status(401).send({ error: 'Missing bearer token' });
     const valid = await getStore().verifyAgentToken(agentId, token);
     if (!valid) return reply.status(401).send({ error: 'Invalid agent token' });
+  });
+
+  app.post<{ Params: { agentId: string } }>('/internal/agent/:agentId/approvals', async (req, reply) => {
+    const body = req.body as any;
+    const id = 'ap_' + nanoid();
+    const createdAt = new Date().toISOString();
+    const chineseDescription = body.chinese_description ?? body.chineseDescription ?? null;
+    const consequences = body.consequences ?? null;
+    
+    let fullReason = body.reason ?? null;
+    if (chineseDescription) {
+      fullReason = chineseDescription;
+    }
+    if (consequences) {
+      fullReason = fullReason ? `${fullReason}\n⚠️ 后果: ${consequences}` : consequences;
+    }
+    
+    const approval: ApprovalRecord = await getStore().createApproval({
+      id,
+      actionId: body.action_id ?? body.actionId ?? null,
+      swarmId: body.swarm_id ?? body.swarmId ?? null,
+      agentId: body.agent_id ?? body.agentId ?? req.params.agentId,
+      reason: fullReason,
+      riskLevel: body.risk_level ?? body.riskLevel ?? null,
+      status: 'pending' as const,
+      reviewer: null,
+      comment: null,
+      createdAt,
+      decidedAt: null,
+    });
+    
+    app.log.info(`[internalAgent] Created approval: ${approval.id} for agent ${approval.agentId}, riskLevel: ${approval.riskLevel}, status: ${approval.status}`);
+    app.log.info(`[internalAgent] Emitting approval:requested event to eventBus`);
+    app.log.info(`[internalAgent] Approval data: ${JSON.stringify(approval)}`);
+    
+    eventBus.emit({ type: 'approval:requested', approval });
+    
+    if (approval.agentId) {
+      const store = getStore();
+      const agent = await store.getAgent(approval.agentId);
+      if (agent?.machineId) {
+        app.log.info(`[internalAgent] Notifying daemon on machine ${agent.machineId}`);
+        daemonRegistry.send(agent.machineId, { type: 'approval:requested', approval: approval as any });
+      } else {
+        app.log.warn(`[internalAgent] Agent ${approval.agentId} has no machineId, cannot notify daemon`);
+      }
+    }
+    
+    return reply.status(201).send(approval);
   });
 
   app.get<{ Params: { agentId: string } }>('/internal/agent/:agentId/auth/whoami', async (req, reply) => {

@@ -99,22 +99,22 @@ export async function handleDaemonActionUpdate(
 async function ensureApprovalCreated(agentId: string, action: DaemonActionUpdate): Promise<void> {
   if (!action.approval_id) return;
   const store = getStore();
-  const existing = await store.getApproval(action.approval_id);
-  if (!existing) {
-    const approval = await store.createApproval({
+  let approval = await store.getApproval(action.approval_id);
+  if (!approval) {
+    approval = await store.createApproval({
       id: action.approval_id,
       actionId: action.action_id,
       agentId,
-      reason: `Action ${action.action_id} flagged as risk_detected`,
-      riskLevel: 'medium',
+      reason: '高危操作需要审批 - 请确认是否继续执行',
+      riskLevel: 'high',
       status: 'pending',
       createdAt: new Date().toISOString(),
       reviewer: null,
       comment: null,
       decidedAt: null,
     });
-    eventBus.emit({ type: 'approval:requested', approval });
   }
+  eventBus.emit({ type: 'approval:requested', approval });
 }
 
 /**

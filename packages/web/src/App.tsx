@@ -13,7 +13,6 @@ import { ObservabilityPanel } from './components/ObservabilityPanel.js';
 import { SwarmInitPanel } from './components/SwarmInitPanel.js';
 import { MobileTopBar } from './components/MobileTopBar.js';
 import { LoginView } from './components/LoginView.js';
-import { ApprovalDialog, ApprovalCollapsedBar } from './components/ApprovalDialog.js';
 import type { Channel, Message, MessageThread, Agent, Machine, AgentActivity, VersionInfo, Task, Reminder, SearchMessageResult, GoalBrief, GoalAlignment, ApprovalRecord, LockEvent } from './api.js';
 import { AuthError, WEB_COMMIT_SHA, WEB_VERSION, buildWsUrl, getChannels, getMessages, getMessageThread, sendMessage, getAgents, getMachines, getAgentActivities, getHubVersion, getTasks, messageToTask, startGoalAlignment, getAgentReminders, createChannel, deleteChannel, searchMessages, setAuthFailureHandler, verifyAuthToken, getApprovals, initSwarm, decideApproval } from './api.js';
 import { clearStoredAuthToken, getEffectiveAuthToken, markSignedOut, setStoredAuthToken } from './auth.js';
@@ -410,48 +409,10 @@ export function App() {
           });
         } else if (msg.type === 'lock:update') {
           setLockEvents((prev) => [{ type: msg.state, path: msg.path, agentId: msg.agentId, since: msg.since }, ...prev].slice(0, 50));
-        } else if (msg.type === 'thought_log') {
-          // thought_log events are displayed via activity system
-          // Add them as virtual activities for the observability panel
-          setActivitiesByAgent((prev) => {
-            const agentId = msg.event.agent_id ?? 'unknown';
-            const current = prev[agentId] ?? [];
-            const virtualActivity = {
-              id: msg.event.event_id,
-              agentId,
-              type: (msg.event.severity === 'error' ? 'error' : msg.event.severity === 'warn' ? 'working' : 'thinking') as any,
-              detail: msg.event.message,
-              createdAt: msg.event.timestamp ?? new Date().toISOString(),
-            };
-            if (current.some((a) => a.id === virtualActivity.id)) return prev;
-            return { ...prev, [agentId]: [virtualActivity, ...current].slice(0, 200) };
-          });
         } else if (msg.type === 'daemon:action:update') {
-          // Add action update as activity for the agent
-          setActivitiesByAgent((prev) => {
-            const agentId = msg.agentId;
-            const current = prev[agentId] ?? [];
-            const status = msg.action.status;
-            const activityType = status === 'success' ? 'output'
-              : status === 'error' || status === 'timed_out' ? 'error'
-              : status === 'waiting_lock' || status === 'risk_detected' || status === 'awaiting_approval' ? 'working'
-              : 'thinking';
-            const virtualActivity = {
-              id: `action:${msg.action.action_id}:${status}`,
-              agentId,
-              type: activityType as any,
-              detail: `action ${msg.action.action_id} → ${status}${msg.action.stdout ? ': ' + msg.action.stdout.slice(0, 120) : ''}`,
-              createdAt: msg.action.timestamp ?? new Date().toISOString(),
-            };
-            if (current.some((a) => a.id === virtualActivity.id)) return prev;
-            return { ...prev, [agentId]: [virtualActivity, ...current].slice(0, 200) };
-          });
           // Also update lock events if this is a lock-related status
           if (msg.action.status === 'waiting_lock') {
             setLockEvents((prev) => [{ type: 'locked' as const, path: msg.action.lock_owner ?? 'unknown', agentId: msg.agentId, since: msg.action.timestamp }, ...prev].slice(0, 50));
-          }
-          if (msg.action.status === 'success' || msg.action.status === 'error' || msg.action.status === 'timed_out') {
-            setLockEvents((prev) => [{ type: 'released' as const, path: msg.agentId, agentId: msg.agentId, since: msg.action.timestamp }, ...prev].slice(0, 50));
           }
         }
       };
@@ -571,11 +532,55 @@ export function App() {
     setSelectedChannel(channel.id);
   };
 
-  const handleDeleteChannel = async (id: string) => {
-    await deleteChannel(id);
-    setChannels((prev) => prev.filter((channel) => channel.id !== id));
-    if (selectedChannel === id) setSelectedChannel('general');
-  };
+  const handleDeleteChannel = useCallback(async (id: string, channelName?: string) => {
+    const name = channelName || channels.find((c) => c.id === id)?.name || id;
+
+    const confirmed = window.confirm(`Delete #${name}?`);
+    if (!confirmed) {
+      console.log('User cancelled deletion of channel:', id);
+      return;
+    }
+
+    console.log('User confirmed deletion of channel:', id);
+
+    try {
+      await deleteChannel(id);
+      console.log('Channel deleted successfully:', id);
+
+      setChannels((prev) => prev.filter((channel) => channel.id !== id));
+      setMessagesByChannel((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+
+      if (selectedChannelRef.current === id) {
+        setSelectedChannel('general');
+      }
+    } catch (err) {
+      console.error('Failed to delete channel:', err);
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.includes('ERR_ABORTED')) {
+        alert(`删除频道失败: ${message}`);
+      }
+    }
+  }, [channels]);
+
+  const handleApprovalAction = useCallback(async (approvalId: string, approve: boolean) => {
+    try {
+      const updated = await decideApproval(approvalId, approve, 'user');
+      setApprovals((prev) => {
+        const newApprovals = prev.map((a) => (a.id === updated.id ? updated : a));
+        const activeApprovals = newApprovals.filter((a) => isApprovalActive(a));
+        if (activeApprovals.length === 0) {
+          setApprovalsCollapsed(false);
+        }
+        return activeApprovals;
+      });
+    } catch (err) {
+      console.error(`Failed to ${approve ? 'approve' : 'reject'}:`, err);
+    }
+  }, []);
 
   const selectedChannelObj = channels.find((c) => c.id === selectedChannel);
   const selectedAgent = selectedAgentId ? agents.find((a) => a.id === selectedAgentId) : undefined;
@@ -584,9 +589,9 @@ export function App() {
     ? 'Tasks'
     : selectedView === 'knowledge'
       ? 'Knowledge'
-    : selectedAgent
-      ? selectedAgent.displayName ?? selectedAgent.name
-      : `# ${selectedChannelObj?.name ?? selectedChannel}`;
+      : selectedAgent
+        ? selectedAgent.displayName ?? selectedAgent.name
+        : `# ${selectedChannelObj?.name ?? selectedChannel}`;
 
   if (authState === 'checking') {
     return <div className="login-shell"><div className="login-card">Loading...</div></div>;
@@ -674,179 +679,14 @@ export function App() {
               messages={currentMessages}
               agents={agents}
               activitiesByAgent={activitiesByAgent}
-              lockEvents={lockEvents}
               targetMessageId={targetMessageId}
               onCreateTask={handleMessageToTask}
               onCreateGoal={handleMessageToGoal}
               onOpenThread={handleOpenThread}
               onOpenAgent={handleOpenAgent}
               onTargetMessageSettled={() => setTargetMessageId(undefined)}
-              onTriggerTestLock={() => {
-                setLockEvents((prev) => [
-                  { type: 'locked', path: 'src/test-file.ts', agentId: 'test-agent-1', since: new Date().toISOString() },
-                  { type: 'locked', path: 'src/another-file.ts', agentId: 'test-agent-2', since: new Date().toISOString() },
-                  ...prev,
-                ]);
-              }}
-              onReleaseTestLock={() => {
-                setLockEvents((prev) => prev.filter((lock) => lock.type !== 'locked' || lock.path !== 'src/test-file.ts'));
-              }}
             />
-            {/* High-Risk Approval Dialog - Floating above Composer */}
-            {(() => {
-              const now = Date.now();
-              const pendingApprovals = approvals.filter((approval) => isApprovalActive(approval, now));
-              if (pendingApprovals.length === 0) return null;
 
-              const handleApprove = async (approvalId: string) => {
-                try {
-                  const updated = await decideApproval(approvalId, true, 'user');
-                  setApprovals((prev) => {
-                    const newApprovals = prev.map((a) => (a.id === updated.id ? updated : a));
-                    const activeApprovals = newApprovals.filter((a) => isApprovalActive(a));
-                    if (activeApprovals.length === 0) {
-                      setApprovalsCollapsed(false);
-                    }
-                    return activeApprovals;
-                  });
-                } catch (err) {
-                  console.error('Failed to approve:', err);
-                }
-              };
-
-              const handleReject = async (approvalId: string) => {
-                try {
-                  const updated = await decideApproval(approvalId, false, 'user');
-                  setApprovals((prev) => {
-                    const newApprovals = prev.map((a) => (a.id === updated.id ? updated : a));
-                    const activeApprovals = newApprovals.filter((a) => isApprovalActive(a));
-                    if (activeApprovals.length === 0) {
-                      setApprovalsCollapsed(false);
-                    }
-                    return activeApprovals;
-                  });
-                } catch (err) {
-                  console.error('Failed to reject:', err);
-                }
-              };
-
-              const highestRisk = pendingApprovals.reduce((highest, a) => {
-                const levels: Record<string, number> = { low: 1, medium: 2, high: 3 };
-                const current = levels[a.riskLevel ?? ''] || 0;
-                const highestLevel = levels[highest] || 0;
-                return current > highestLevel ? (a.riskLevel ?? 'high') : highest;
-              }, 'high');
-
-              if (approvalsCollapsed) {
-                return (
-                  <ApprovalCollapsedBar
-                    count={pendingApprovals.length}
-                    riskLevel={highestRisk}
-                    onExpand={() => setApprovalsCollapsed(false)}
-                  />
-                );
-              }
-
-              // Show only the first (highest priority) approval as floating dialog
-              const firstApproval = pendingApprovals[0];
-              return (
-                <ApprovalDialog
-                  key={firstApproval.id}
-                  approval={firstApproval}
-                  agents={agents}
-                  onApprove={handleApprove}
-                  onReject={handleReject}
-                  onCollapse={() => setApprovalsCollapsed(true)}
-                />
-              );
-            })()}
-            {/* Active File Locks Bar - Above Composer */}
-            {(() => {
-              const activeLocks = lockEvents.filter((lock) => lock.type === 'locked');
-              if (activeLocks.length === 0) return null;
-              return (
-                <div className="active-locks-bar" style={{
-                  background: '#ff3b30',
-                  borderTop: '2px solid #000',
-                  borderBottom: '2px solid #000',
-                  padding: '8px 16px',
-                  fontFamily: "'Courier New', monospace",
-                  flexShrink: 0,
-                  animation: 'active-locks-bar-pulse 1.5s ease-in-out infinite',
-                }}>
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 12,
-                  }}>
-                    <span style={{
-                      fontSize: 12,
-                      fontWeight: 700,
-                      color: '#fff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                    }}>
-                      <span style={{ fontSize: 16 }}>🔒</span>
-                      ACTIVE FILE LOCKS ({activeLocks.length})
-                    </span>
-                    <div style={{
-                      display: 'flex',
-                      gap: 8,
-                      flexWrap: 'wrap',
-                      marginLeft: 'auto',
-                    }}>
-                      {activeLocks.slice(0, 3).map((lock, idx) => (
-                        <span
-                          key={`lock:${lock.path}:${idx}`}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '2px 6px',
-                            background: '#fff',
-                            border: '1px solid #000',
-                            fontSize: 10,
-                            color: '#ff3b30',
-                            fontWeight: 700,
-                          }}
-                        >
-                          <span>{resolveAgentName(lock.agentId, agents)}</span>
-                          <code style={{
-                            background: '#ff3b30',
-                            color: '#fff',
-                            padding: '0 3px',
-                            fontFamily: "'Courier New', monospace",
-                            fontSize: 9,
-                            maxWidth: 120,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}>
-                            {lock.path.split('/').pop() || lock.path}
-                          </code>
-                          {lock.since ? (
-                            <span style={{ fontSize: 9, color: '#666' }}>
-                              {formatLockDuration(lock.since)}
-                            </span>
-                          ) : null}
-                        </span>
-                      ))}
-                      {activeLocks.length > 3 ? (
-                        <span style={{
-                          fontSize: 10,
-                          color: '#fff',
-                          fontWeight: 700,
-                          alignSelf: 'center',
-                        }}>
-                          +{activeLocks.length - 3} more
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
             <Composer
               agents={agents}
               channelName={selectedChannelObj?.name ?? selectedChannel}
@@ -855,6 +695,11 @@ export function App() {
                 setDraftsByChannel((prev) => content ? { ...prev, [selectedChannel]: content } : omitKey(prev, selectedChannel));
               }}
               onSend={handleSend}
+              approvals={approvals}
+              onApprove={(id) => handleApprovalAction(id, true)}
+              onReject={(id) => handleApprovalAction(id, false)}
+              approvalsCollapsed={approvalsCollapsed}
+              onToggleApprovals={() => setApprovalsCollapsed(!approvalsCollapsed)}
             />
           </>
         )}
@@ -1068,19 +913,4 @@ function pageToPath({ selectedView, selectedChannel, selectedAgentId, rightPanel
   return `/channels/${encodeURIComponent(selectedChannel)}`;
 }
 
-function resolveAgentName(agentId: string, agents: Agent[]): string {
-  const agent = agents.find((a) => a.id === agentId);
-  return agent?.displayName ?? agent?.name ?? agentId;
-}
 
-function formatLockDuration(since: string): string {
-  const startTime = new Date(since).getTime();
-  const now = Date.now();
-  const elapsed = now - startTime;
-  const seconds = Math.floor(elapsed / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h${minutes % 60}m`;
-}

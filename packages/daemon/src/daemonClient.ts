@@ -127,22 +127,36 @@ export class DaemonClient {
     }
 
     if (msg.type === 'approval:resolved') {
+      console.log('[daemon] received approval:resolved event:', JSON.stringify(msg.approval));
       void (async () => {
-        const result = await handleServerApprovalMessage(msg);
         const approval = msg.approval;
-        if (!result || !approval?.agentId) return;
-        // Send back action execution result after approval decision
+        if (!approval?.agentId) {
+          console.log('[daemon] approval missing agentId, skipping');
+          return;
+        }
+
+        console.log('[daemon] calling resumePendingApproval for approvalId:', approval.id, 'agentId:', approval.agentId);
+        // Resume the suspended agent with the approval decision
+        this.processManager.resumePendingApproval(
+          approval.id,
+          approval.status === 'approved',
+          approval.status === 'approved' ? 'approved' : undefined,
+          approval.status !== 'approved' ? 'rejected' : undefined,
+        );
+
+        // Also handle result via handleServerApprovalMessage for action execution
+        const result = await handleServerApprovalMessage(msg);
         const r = result as any;
-        const status = r.status ?? (approval.status === 'approved' ? 'approved' : 'rejected');
+        const status = r?.status ?? (approval.status === 'approved' ? 'approved' : 'rejected');
         this.sendRawMessage({
           type: 'daemon:action:update',
           agentId: approval.agentId,
           action: {
-            action_id: r.action_id ?? approval.id,
+            action_id: r?.action_id ?? approval.id,
             status: status,
-            stdout: r.stdout,
-            stderr: r.stderr,
-            error_type: r.error_type,
+            stdout: r?.stdout,
+            stderr: r?.stderr,
+            error_type: r?.error_type,
             timestamp: new Date().toISOString(),
             approval_id: approval.id,
           },

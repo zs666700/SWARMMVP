@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { nanoid } from 'nanoid';
 import { drizzle, type LibSQLDatabase } from 'drizzle-orm/libsql';
 import { createClient, type Client } from '@libsql/client';
-import { asc, desc, eq, inArray, or } from 'drizzle-orm';
+import { asc, desc, eq, inArray, or, gte, lt, and } from 'drizzle-orm';
 import type { Channel, Message, MessageThread, Machine, Agent, RuntimeId, AgentStatus, AgentActivity, DirectMessage, DirectMessageThread, AgentDelegation, AgentTokenInfo, Task, TaskStatus, GoalBrief, GoalBriefStatus, GoalAlignment, GoalAlignmentStatus, Reminder, ReminderStatus, SearchMessageResult, KnowledgeEntry, KnowledgeKind, KnowledgeSearchResult, KnowledgeStatus, ApprovalRecord } from '@crewden/shared';
 import { resolveAgentReference } from '@crewden/hub-core';
 import { activities, agentDelegations, agentTokens, approvals, agents, auditLogs, channels, directMessages, goalAlignments, goals, knowledgeEntries, machines, messages, reminders, tasks } from './schema.js';
@@ -728,6 +728,54 @@ export class SqliteStore {
       createdAt: row.createdAt,
       decidedAt: row.decidedAt ?? undefined,
     }));
+  }
+
+  async listPendingApprovals(maxAgeMs?: number): Promise<ApprovalRecord[]> {
+    await initDb();
+    let rows;
+    if (maxAgeMs) {
+      const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+      rows = await getDb()
+        .select()
+        .from(approvals)
+        .where(and(eq(approvals.status, 'pending'), gte(approvals.createdAt, cutoff)))
+        .orderBy(desc(approvals.createdAt));
+    } else {
+      rows = await getDb()
+        .select()
+        .from(approvals)
+        .where(eq(approvals.status, 'pending'))
+        .orderBy(desc(approvals.createdAt));
+    }
+    return rows.map((row) => ({
+      id: row.id,
+      actionId: row.actionId ?? undefined,
+      swarmId: row.swarmId ?? undefined,
+      agentId: row.agentId ?? undefined,
+      reason: row.reason ?? undefined,
+      riskLevel: row.riskLevel as ApprovalRecord['riskLevel'] | undefined,
+      status: row.status as ApprovalRecord['status'],
+      reviewer: row.reviewer ?? undefined,
+      comment: row.comment ?? undefined,
+      createdAt: row.createdAt,
+      decidedAt: row.decidedAt ?? undefined,
+    }));
+  }
+
+  async expireOldPendingApprovals(maxAgeMs: number): Promise<number> {
+    await initDb();
+    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+    const result = await getDb()
+      .update(approvals)
+      .set({ 
+        status: 'rejected', 
+        reviewer: 'system', 
+        comment: 'Auto-expired due to timeout',
+        decidedAt: new Date().toISOString()
+      })
+      .where(and(eq(approvals.status, 'pending'), lt(approvals.createdAt, cutoff)))
+      .returning();
+    return result.length;
   }
 
   async decideApproval(id: string, decision: { approved: boolean; reviewer?: string; comment?: string }): Promise<ApprovalRecord | undefined> {

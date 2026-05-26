@@ -19,7 +19,7 @@ type Props = {
   onOpenSearch: () => void;
   onSelectChannel: (id: string) => void;
   onCreateChannel: (name: string) => Promise<void>;
-  onDeleteChannel: (id: string) => Promise<void>;
+  onDeleteChannel: (id: string, name?: string) => Promise<void>;
   onSelectAgent: (id: string) => void;
   onOpenAgents: () => void;
   className?: string;
@@ -66,6 +66,7 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
   const [creating, setCreating] = useState(false);
   const [channelName, setChannelName] = useState('');
   const [channelError, setChannelError] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const submitChannel = async () => {
     const name = channelName.trim();
@@ -80,17 +81,29 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
     }
   };
 
+  const handleDelete = async (channelId: string, channelName: string) => {
+    if (channelId === 'general') return;
+    if (isDeleting) return;
+    
+    setIsDeleting(true);
+    try {
+      await onDeleteChannel(channelId, channelName);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   return (
     <div className={`sidebar-shell${className ? ` ${className}` : ''}`} style={S.sidebar}>
       <div className="sidebar-item sidebar-workspace" style={S.workspaceName}>
-        <span>▶ {t('nav.workspace')}</span>
+        <span>▶ {t('nav.workspace')}<span className="sidebar-cn">{locale === 'en' ? '（工作区）' : ''}</span></span>
         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <span title={versionTitle(webVersion, hubVersion)} style={{ fontSize: 10, fontWeight: 400, opacity: 0.65 }}>
             web {shortVersion(webVersion.version)}
           </span>
           {onSignOut ? (
             <button type="button" onClick={onSignOut} title="Sign out" style={signOutButtonStyle}>
-              OUT
+              OUT<span className="sidebar-cn" style={{ marginLeft: 2 }}>{locale === 'en' ? '（退出）' : ''}</span>
             </button>
           ) : null}
           <button type="button" onClick={toggleLocale} title={`Switch to ${locale === 'en' ? '中文' : 'English'}`} style={localeButtonStyle}>
@@ -101,7 +114,7 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
 
       <div style={{ padding: '4px 0' }}>
         <button className="sidebar-item" onClick={() => { onOpenSearch(); onNavigate?.(); }} style={navButtonStyle(false)}>
-          <span style={{ flex: 1 }}>{t('nav.search')}</span>
+          <span style={{ flex: 1 }}>{t('nav.search')}<span className="sidebar-cn">{locale === 'en' ? '（搜索）' : ''}</span></span>
           <span style={{ fontSize: 10 }}>⌘K</span>
         </button>
         <button className={`sidebar-item${selectedView === 'tasks' ? ' sidebar-item-active' : ''}`} onClick={() => { onSelectTasks(); onNavigate?.(); }} style={{
@@ -122,7 +135,7 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
           cursor: 'pointer',
           textAlign: 'left',
         }}>
-          <span style={{ flex: 1 }}>{t('nav.tasks')}</span>
+          <span style={{ flex: 1 }}>{t('nav.tasks')}<span className="sidebar-cn">{locale === 'en' ? '（任务）' : ''}</span></span>
           <span style={{ fontSize: 10 }}>{taskCount}</span>
         </button>
         <button className={`sidebar-item${selectedView === 'knowledge' ? ' sidebar-item-active' : ''}`} onClick={() => { onSelectKnowledge(); onNavigate?.(); }} style={{
@@ -143,10 +156,10 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
           cursor: 'pointer',
           textAlign: 'left',
         }}>
-          <span style={{ flex: 1 }}>{t('nav.knowledge')}</span>
+          <span style={{ flex: 1 }}>{t('nav.knowledge')}<span className="sidebar-cn">{locale === 'en' ? '（知识库）' : ''}</span></span>
         </button>
 
-        <SectionHeader label={t('nav.channels')} count={channels.length} action={<button onClick={() => setCreating(true)} style={miniButtonStyle}>+</button>} />
+        <SectionHeader label={`${t('nav.channels')}${locale === 'en' ? '（频道）' : ''}`} count={channels.length} action={<button onClick={() => setCreating(true)} style={miniButtonStyle}>+</button>} />
         {creating ? (
           <div style={{ margin: '2px 8px 6px' }}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4 }}>
@@ -185,13 +198,11 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
               onSelectChannel(ch.id);
               onNavigate?.();
             }}
-            onDelete={ch.id === 'general' ? undefined : async () => {
-              if (window.confirm(`Delete #${ch.name}?`)) await onDeleteChannel(ch.id);
-            }}
+            onDelete={ch.id === 'general' || isDeleting ? undefined : () => handleDelete(ch.id, ch.name)}
           />
         ))}
 
-        <SectionHeader label={t('nav.agents')} count={agents.length} style={{ marginTop: 8 }} action={<button onClick={() => { onOpenAgents(); onNavigate?.(); }} style={miniButtonStyle}>MANAGE</button>} />
+        <SectionHeader label={`${t('nav.agents')}${locale === 'en' ? '（智能体）' : ''}`} count={agents.length} style={{ marginTop: 8 }} action={<button onClick={() => { onOpenAgents(); onNavigate?.(); }} style={miniButtonStyle}>MANAGE<span className="sidebar-cn" style={{ marginLeft: 2 }}>{locale === 'en' ? '（管理）' : ''}</span></button>} />
         {agents.length === 0 && <EmptyHint text="no agents" />}
         {agents.map((a) => {
           const latestActivity = activitiesByAgent[a.id]?.[0];
@@ -238,8 +249,8 @@ export function Sidebar({ channels, agents, activitiesByAgent = {}, machines, se
           );
         })}
 
-        <SectionHeader label={t('nav.machines')} count={machines.length} style={{ marginTop: 8 }} />
-        {machines.length === 0 && <EmptyHint text="no daemon connected" />}
+        <SectionHeader label={`${t('nav.machines')}${locale === 'en' ? '（机器）' : ''}`} count={machines.length} style={{ marginTop: 8 }} />
+        {machines.length === 0 && <EmptyHint text="no daemon connected（无守护进程连接）" />}
         {machines.map((m) => (
           <div key={m.id} style={{
             display: 'flex',
@@ -386,9 +397,18 @@ function ChannelItem({ id, name, active, onClick, onDelete }: { id: string; name
       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{name}</span>
       {onDelete ? (
         <button
+          type="button"
           onClick={(event) => {
             event.stopPropagation();
+            event.preventDefault();
             onDelete();
+          }}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              onDelete();
+            }
           }}
           title={`Delete ${id}`}
           style={{ border: '1.5px solid #000', background: '#fff', color: '#000', fontWeight: 700, cursor: 'pointer', height: 20, minWidth: 20 }}
