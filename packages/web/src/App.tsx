@@ -786,6 +786,7 @@ export function App() {
             className="right-rail-trigger-button"
           >
             AGENTS
+            <span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2, opacity: 0.7 }}>智能体管理</span>
           </button>
           <button
             onClick={() => setRightPanel('observability')}
@@ -794,6 +795,7 @@ export function App() {
             className="right-rail-trigger-button right-rail-trigger-button-observability"
           >
             OBSERVE
+            <span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2, opacity: 0.7 }}>运行监控</span>
           </button>
           <button
             onClick={() => setRightPanel('swarm')}
@@ -802,6 +804,7 @@ export function App() {
             className="right-rail-trigger-button right-rail-trigger-button-swarm"
           >
             SWARM INIT
+            <span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2, opacity: 0.7 }}>集群初始化</span>
           </button>
         </div>
       )}

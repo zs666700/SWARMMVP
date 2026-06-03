@@ -60,11 +60,11 @@ export function AgentDetailPanel({ agent, agents, machines, activities, reminder
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', borderBottom: '2px solid #000', background: '#fff' }}>
-        <TabButton active={tab === 'profile'} onClick={() => setTab('profile')}>PROFILE</TabButton>
-        <TabButton active={tab === 'dms'} onClick={() => setTab('dms')}>DMS</TabButton>
-        <TabButton active={tab === 'reminders'} onClick={() => setTab('reminders')}>REMIND</TabButton>
-        <TabButton active={tab === 'workspace'} onClick={() => setTab('workspace')}>FILES</TabButton>
-        <TabButton active={tab === 'activity'} onClick={() => setTab('activity')}>LOG</TabButton>
+        <TabButton active={tab === 'profile'} onClick={() => setTab('profile')}>PROFILE<span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2 }}>配置管理</span></TabButton>
+        <TabButton active={tab === 'dms'} onClick={() => setTab('dms')}>DMS<span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2 }}>私信沟通</span></TabButton>
+        <TabButton active={tab === 'reminders'} onClick={() => setTab('reminders')}>REMIND<span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2 }}>定时提醒</span></TabButton>
+        <TabButton active={tab === 'workspace'} onClick={() => setTab('workspace')}>FILES<span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2 }}>工作区文件</span></TabButton>
+        <TabButton active={tab === 'activity'} onClick={() => setTab('activity')}>LOG<span style={{ display: 'block', fontSize: 9, fontWeight: 400, marginTop: 2 }}>活动日志</span></TabButton>
       </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 12 }}>
@@ -555,7 +555,7 @@ function TabButton({ active, onClick, children }: { active: boolean; onClick: ()
   return (
     <button onClick={onClick} style={{
       minWidth: 0,
-      padding: '9px 4px',
+      padding: '6px 4px',
       border: 'none',
       borderRight: '2px solid #000',
       background: active ? '#FFD700' : '#fff',
@@ -565,7 +565,11 @@ function TabButton({ active, onClick, children }: { active: boolean; onClick: ()
       fontSize: 10,
       cursor: 'pointer',
       overflow: 'hidden',
-      textOverflow: 'ellipsis',
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 2,
     }}>
       {children}
     </button>
