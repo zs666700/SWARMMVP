@@ -1789,6 +1789,8 @@ export class CrewdenHub extends DurableObject<Env> {
       if (thread.root.channelId !== channel.id) return json({ error: 'Thread root belongs to another channel' }, 400);
       threadRootId = thread.root.id;
     }
+    // Parse @mentions from the agent's message content
+    const mentions = this.parseMentions(parsed.data.content);
     const message = this.createMessage({
       id: crypto.randomUUID(),
       channelId: channel.id,
@@ -1796,6 +1798,7 @@ export class CrewdenHub extends DurableObject<Env> {
       agentId: agent.id,
       content: parsed.data.content,
       threadRootId,
+      mentions,
     });
     if (message.threadRootId) {
       const thread = this.getThread(message.threadRootId);
@@ -1803,6 +1806,27 @@ export class CrewdenHub extends DurableObject<Env> {
     } else {
       this.broadcast({ type: 'message:new', message });
     }
+
+    // Deliver to @mentioned agents (exclude the sender to avoid self-delivery loop)
+    if (mentions) {
+      for (const mention of mentions) {
+        if (mention.type !== 'agent') continue;
+        if (mention.id === agent.id) continue;
+        const targetAgent = this.getAgent(mention.id);
+        const machineId = targetAgent ? this.resolveStartMachineId(targetAgent) : undefined;
+        if (targetAgent && machineId && targetAgent.status !== 'inactive') {
+          this.sendToDaemon(machineId, {
+            type: 'agent:deliver',
+            agentId: targetAgent.id,
+            seq: Date.now(),
+            message: toAgentDelivery(message, channel),
+            channelId: channel.id,
+            config: this.toAgentRuntimeConfig(targetAgent),
+          });
+        }
+      }
+    }
+
     return json(message, 201);
   }
 

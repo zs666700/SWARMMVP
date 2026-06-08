@@ -37,7 +37,7 @@ import {
   type TaskReview,
   type ApprovalRecord,
 } from '@crewden/shared';
-import { buildClarifyingQuestions, inferGoalRiskLevel, recommendAgentsForGoal, toRuntimeConfig } from '@crewden/hub-core';
+import { buildClarifyingQuestions, inferGoalRiskLevel, recommendAgentsForGoal, toAgentDelivery, toRuntimeConfig } from '@crewden/hub-core';
 import { getStore } from '../db.js';
 import { eventBus } from '../events.js';
 import { daemonRegistry } from '../daemonRegistry.js';
@@ -46,6 +46,7 @@ import { buildOpenTaskSummary, notifyTaskAssignee } from '../taskDelivery.js';
 import { matchesAgentCapability } from '../taskMatching.js';
 import { archiveGoal } from './knowledge.js';
 import { validateAgentRuntimePatch } from '../agentRuntimePatch.js';
+import { parseMentions } from '../mentions.js';
 
 export async function internalAgentRoutes(app: FastifyInstance) {
   app.addHook('preHandler', async (req, reply) => {
@@ -173,6 +174,9 @@ export async function internalAgentRoutes(app: FastifyInstance) {
       threadRootId = thread.root.id;
     }
 
+    // Parse @mentions from the agent's message content
+    const mentions = parseMentions(parsed.data.content, await store.listAgents());
+
     const message = await store.createMessage({
       id: nanoid(),
       channelId: channel.id,
@@ -180,6 +184,7 @@ export async function internalAgentRoutes(app: FastifyInstance) {
       agentId: agent.id,
       content: parsed.data.content,
       threadRootId,
+      mentions,
     });
     if (message.threadRootId) {
       const thread = await store.getThread(message.threadRootId);
@@ -187,6 +192,27 @@ export async function internalAgentRoutes(app: FastifyInstance) {
     } else {
       eventBus.emit({ type: 'message:new', message });
     }
+
+    // Deliver to @mentioned agents (exclude the sender to avoid self-delivery loop)
+    if (mentions) {
+      for (const mention of mentions) {
+        if (mention.type !== 'agent') continue;
+        if (mention.id === agent.id) continue;
+        const targetAgent = await store.getAgent(mention.id);
+        if (targetAgent?.machineId && targetAgent.status !== 'inactive') {
+          daemonRegistry.send(targetAgent.machineId, {
+            type: 'agent:deliver',
+            agentId: targetAgent.id,
+            seq: Date.now(),
+            message: toAgentDelivery(message, channel),
+            channelId: channel.id,
+            config: toRuntimeConfig(targetAgent),
+            inboxSummary: await buildOpenTaskSummary(targetAgent),
+          });
+        }
+      }
+    }
+
     return reply.status(201).send(message);
   });
 

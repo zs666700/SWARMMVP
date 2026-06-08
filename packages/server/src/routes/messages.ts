@@ -3,9 +3,10 @@ import { nanoid } from 'nanoid';
 import { getStore } from '../db.js';
 import { daemonRegistry } from '../daemonRegistry.js';
 import { eventBus } from '../events.js';
-import { CreateMessageRequestSchema, type Agent, type Mention } from '@crewden/shared';
+import { CreateMessageRequestSchema } from '@crewden/shared';
 import { toAgentDelivery, toRuntimeConfig } from '@crewden/hub-core';
 import { buildOpenTaskSummary } from '../taskDelivery.js';
+import { parseMentions } from '../mentions.js';
 
 export async function messageRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>('/api/channels/:id/messages', async (req, reply) => {
@@ -44,6 +45,7 @@ export async function messageRoutes(app: FastifyInstance) {
       eventBus.emit({ type: 'message:new', message });
     }
 
+    // Collect all target agents (explicit agentId + @mentions), deduplicated
     const targetAgentIds = new Set<string>();
     if (agentId) targetAgentIds.add(agentId);
     for (const mention of mentions ?? []) {
@@ -73,19 +75,4 @@ export async function messageRoutes(app: FastifyInstance) {
     if (!thread) return reply.status(404).send({ error: 'Message not found' });
     return thread;
   });
-}
-
-function parseMentions(content: string, agents: Agent[]): Mention[] | undefined {
-  const mentions = new Map<string, Mention>();
-  if (/@user\b/.test(content)) mentions.set('user:user', { type: 'user', id: 'user', label: 'user' });
-  for (const agent of agents) {
-    const labels = [agent.displayName, agent.name].filter(Boolean) as string[];
-    for (const label of labels) {
-      if (content.includes(`@${label}`)) {
-        mentions.set(`agent:${agent.id}`, { type: 'agent', id: agent.id, label });
-        break;
-      }
-    }
-  }
-  return mentions.size ? [...mentions.values()] : undefined;
 }
